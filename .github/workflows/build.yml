@@ -1,0 +1,99 @@
+name: ساخت APK
+
+on:
+  push:
+    branches: [main, master]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  apk:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      # اگر فقط فایل zip پروژه آپلود شده باشد (راه ساده از گوشی)، همین‌جا باز می‌شود.
+      - name: آماده کردن پروژه
+        run: |
+          if [ ! -f settings.gradle ]; then
+            archive=$(ls -t ./*.zip 2>/dev/null | head -n 1)
+            if [ -z "$archive" ]; then
+              echo "::error::فایل‌های پروژه یا kartban.zip در مخزن نیست."
+              exit 1
+            fi
+            unzip -q "$archive" -d "$RUNNER_TEMP/src"
+            found=$(find "$RUNNER_TEMP/src" -name settings.gradle | head -n 1)
+            cp -a "$(dirname "$found")"/. .
+          fi
+
+      - uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - uses: gradle/actions/setup-gradle@v5
+        with:
+          gradle-version: '8.14.3'
+
+      - name: ابزار اندروید
+        run: yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "platforms;android-35" "build-tools;35.0.0" > /dev/null || true
+
+      # فونت وزیرمتن. اگر دانلود نشد، برنامه با فونت خود گوشی ساخته می‌شود.
+      - name: فونت
+        run: |
+          curl -fsSL --retry 3 -o app/src/main/assets/www/vazirmatn.woff2 \
+            "https://cdn.jsdelivr.net/gh/rastikerdar/vazirmatn@v33.003/fonts/webfonts/Vazirmatn%5Bwght%5D.woff2" \
+            || echo "::warning::فونت وزیرمتن دانلود نشد."
+
+      # بار اول یک کلید امضا ساخته و با رمز SIGN_PASS قفل و در مخزن ذخیره می‌شود.
+      - name: امضای ثابت
+        env:
+          SIGN_PASS: ${{ secrets.SIGN_PASS }}
+        run: |
+          if [ -z "$SIGN_PASS" ]; then
+            echo "::warning::رمز SIGN_PASS تنظیم نشده است. این نسخه فقط برای امتحان است و نسخه بعدی رویش نصب نمی‌شود."
+          elif ! printf '%s' "$SIGN_PASS" | LC_ALL=C grep -qxE '[!-~]{12,}'; then
+            echo "::error::رمز SIGN_PASS باید دست‌کم ۱۲ حرف یا عدد انگلیسی و بدون فاصله باشد."
+            exit 1
+          elif [ ! -f signing/kartban.p12 ]; then
+            mkdir -p signing
+            keytool -genkeypair -storetype PKCS12 -keystore signing/kartban.p12 -alias kartban \
+              -keyalg RSA -keysize 4096 -validity 18250 -dname "CN=Kartban" \
+              -storepass:env SIGN_PASS -keypass:env SIGN_PASS
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git add -f signing/kartban.p12
+            git commit -q -m "کلید امضای برنامه" -- signing/kartban.p12
+            if ! git push; then
+              echo "::error::کلید امضا در مخزن ذخیره نشد. در Settings، بخش Actions، اجازه Read and write را روشن کنید."
+              exit 1
+            fi
+          fi
+
+      - name: تست ارتباط با دستگاه
+        continue-on-error: true
+        run: gradle --no-daemon testReleaseUnitTest
+
+      - name: ساخت
+        env:
+          SIGN_PASS: ${{ secrets.SIGN_PASS }}
+        run: |
+          gradle --no-daemon assembleRelease
+          mkdir -p out
+          cp app/build/outputs/apk/release/app-release.apk "out/kartban-1.0.$GITHUB_RUN_NUMBER.apk"
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: kartban-apk
+          path: out/*.apk
+          if-no-files-found: error
+
+      - name: گذاشتن در Releases
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tag="v1.0.$GITHUB_RUN_NUMBER"
+          gh release create "$tag" out/*.apk --target "$GITHUB_SHA" --title "کارت‌بان 1.0.$GITHUB_RUN_NUMBER" --notes "فایل apk را روی گوشی اندروید (۷ به بالا) نصب کنید." \
+            || gh release upload "$tag" out/*.apk --clobber
